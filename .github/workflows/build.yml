@@ -1,0 +1,100 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.22.3'
+          channel: stable
+          cache: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Scaffold & Inject
+        run: |
+          set -euxo pipefail
+          flutter create --platforms=android --org com.poolhack --project-name pool_hack .
+          rm -rf test
+
+          # كتابة سكريبت البايثون في ملف منفصل لتجنب أخطاء المسافات
+          cat > /tmp/inject.py << 'PY'
+          import pathlib, re
+
+          # 1. إعدادات AndroidManifest
+          p = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          perms = '''
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+          '''
+          s = s.replace("<application", perms + "    <application", 1)
+          svc = '''
+                  <service
+                      android:name=".PoolHackService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config"/>
+                  </service>
+          '''
+          s = s.replace("</application>", svc + "    </application>", 1)
+          p.write_text(s)
+
+          # 2. إعدادات build.gradle (اسم الباكدج)
+          p = pathlib.Path("android/app/build.gradle")
+          s = p.read_text()
+          s = re.sub(r'applicationId\s+"[^"]+"', 'applicationId "com.poolhack.overlay"', s)
+          p.write_text(s)
+          PY
+          python3 /tmp/inject.py
+
+          # نسخ ملفات Kotlin
+          PKG_DIR=android/app/src/main/kotlin/com/poolhack/overlay
+          mkdir -p "$PKG_DIR"
+          cp android_overlay/MainActivity.kt "$PKG_DIR/"
+          cp android_overlay/PoolHackService.kt "$PKG_DIR/"
+          cp android_overlay/Vision.kt "$PKG_DIR/"
+          cp android_overlay/AimOverlay.kt "$PKG_DIR/"
+          find android/app/src/main/kotlin -name "MainActivity.kt" -not -path "*/com/poolhack/overlay/*" -delete || true
+
+          # إنشاء ملف إعدادات Accessibility
+          mkdir -p android/app/src/main/res/xml
+          cat > android/app/src/main/res/xml/accessibility_service_config.xml << 'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="100"
+              android:description="@string/app_name"/>
+          XML
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build APK
+        run: flutter build apk --release
+
+      - name: Upload APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pool-hack-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: warn
